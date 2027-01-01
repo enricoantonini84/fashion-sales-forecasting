@@ -13,13 +13,11 @@ import numpy as np
 import pandas as pd
 import seaborn as sns
 from matplotlib import pyplot
-from matplotlib.colors import LogNorm
-from rich.console import Console
-from rich.table import Table
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error, r2_score
 
 FILTERED_SALES_PATH = Path(__file__).resolve().parent / "data/filtered/transactions_train.csv"
 ITEMS_PATH = Path(__file__).resolve().parent / "data/filtered/articles_train.csv"
+FW19_TEST = "FW19 test (no observed FW18 purchases)"
 OUTLIER_THRESHOLD = 400
 
 def load_csvs(item_columns):
@@ -71,51 +69,71 @@ def load_ds(items_columns, purchase_columns, sales_ds, items_ds, year):
     return X, y
 
 
-def score_predictions(model_name, dataset, observed, predicted):
-    return {
-        "model": model_name,
+def evaluate_model(model, X, y, dataset):
+    """
+    Generates the models evaluation indicators (MAE, RMSE, etc...)
+    """
+    # we need to get rid of negative predictions: that's effective for ridge and lasso only
+    predicted = model.predict(X).clip(min=0)
+    actual_total = y.sum()
+    predicted_total = predicted.sum()
+    scores = {
+        "model": model.name,
         "dataset": dataset,
-        "MAE": mean_absolute_error(observed, predicted),
-        "RMSE": root_mean_squared_error(observed, predicted),
-        "R2": r2_score(observed, predicted),
+        "MAE": mean_absolute_error(y, predicted),
+        "RMSE": root_mean_squared_error(y, predicted),
+        "R2": r2_score(y, predicted),
+        "actual_total": actual_total,
+        "predicted_total": predicted_total,
+        "difference_percentage": (predicted_total / actual_total - 1) * 100,
     }
-
-
-def evaluate_model(model_name, y_val, predictions_val, y_19, predictions_19):
-    return [
-        score_predictions(model_name, "FW18 validation", y_val, predictions_val),
-        score_predictions(model_name, "FW19 test (no observed FW18 purchases)", y_19, predictions_19),
-    ]
+    return predicted, scores
 
 
 def print_and_save_metrics(rows, output_path):
     """
-    Print and save metrics for FW18 validation and FW19 test.
+    Print and save FW18 validation metrics, FW19 test metrics and purchase totals
     """
     metrics = pd.DataFrame(rows)
 
     # print values on console after calculation, just for get an immediate
     # overview of the values
-    console = Console()
     for dataset, group in metrics.groupby("dataset", sort=False):
-        table = Table("Model", title=dataset, title_style="bold", header_style="bold cyan")
-        for metric in ("MAE ↓", "RMSE ↓", "R² ↑"):
-            table.add_column(metric, justify="right")
+        print(f"\n{dataset}")
+        scores = group[["model", "MAE", "RMSE", "R2"]]
+        print(scores.to_string(index=False, float_format="{:.4f}".format))
 
-        for row in group.sort_values("MAE").itertuples():
-            table.add_row(row.model.capitalize(), f"{row.MAE:.4f}", f"{row.RMSE:.4f}", f"{row.R2:+.4f}")
-
-        console.print()
-        console.print(table)
+        # if test dataset, then also calculate the total sales in order to get the difference from
+        # ground truth and predicted ones
+        if dataset == FW19_TEST:
+            print("\nFW19 test - Total purchases")
+            totals = group[["model", "actual_total", "predicted_total", "difference_percentage"]]
+            print(totals.to_string(index=False, formatters={
+                "actual_total": "{:,}".format,
+                "predicted_total": "{:,.0f}".format,
+                "difference_percentage": "{:+.2f}%".format,
+            }))
 
     # save the values in csv (useful for the report)
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     metrics.to_csv(output_path, index=False)
 
-    print(f"Metrics saved to {output_path}")
+    print(f"\nMetrics and totals saved to {output_path}")
     print()
     return metrics
+
+
+def save_coefficients(features, ridge, lasso, output_path):
+    """
+    Keep one row per FW18 indicator, excluding the intercepts
+    """
+    coefficients = pd.DataFrame({
+        ridge.name: ridge.coef_,
+        lasso.name: lasso.coef_,
+    }, index=features)
+    coefficients.to_csv(output_path, index_label="indicator")
+    print(f"FW18 coefficients saved to {output_path}")
 
 
 def mean_sales_by_category(y_true, predictions, categories):
@@ -135,7 +153,7 @@ def mean_sales_by_category(y_true, predictions, categories):
 
 def save_prediction_plot(category_means, model_name, output_dir):
     """
-    Compare observed and predicted means with one point per category type cluster.
+    Compare observed and predicted means with one point per category type cluster
     """
 
     # we are choosing top 10 categories, that cover more than 50% of the sales, and assign
@@ -160,75 +178,73 @@ def save_prediction_plot(category_means, model_name, output_dir):
     title = f"{model_name.capitalize()} vs. ground truth sales (FW19 without FW18 purchases)"
     output_path = Path(output_dir) / f"{filename}.png"
 
-    # init subplot and set title and plot limits
-    fig, ax = pyplot.subplots(figsize=(7, 4.6), layout="constrained")
-    limits = [0, 1.05 * rows.drop(columns="n_articles").max(axis=None)]
-    ax.set(title=title, xlabel="Ground truth sales", ylabel=f"{method} predicted sales",
-           xlim=limits, ylim=limits, axisbelow=True)
+    # init plot and set title and plot limits
+    # size 7 × 4.6 it's "calculated" to render 21,2 cm graphs that are useful to get the 
+    # correct witdth for the latex report 
+    pyplot.figure(figsize=(7, 4.6), layout="constrained")
+    limits = [0, 500]
+    pyplot.title(title)
+    pyplot.xlabel("Ground truth sales")
+    pyplot.ylabel(f"{method} predicted sales")
+    pyplot.xlim(limits)
+    pyplot.ylim(limits)
 
     # set grid underneath the plot
-    ax.grid(color="0.88", linewidth=0.30)
-    ax.plot(limits, limits, "--", color="gray", zorder=0)
-    ax.scatter(other_categories["Observed"], other_categories[model_name],
-               s=sizes, color="#ADB6C2", clip_on=False)
+    pyplot.gca().set_axisbelow(True)
+    pyplot.grid(color="black", linewidth=0.30)
+    pyplot.plot(limits, limits, "--", color="gray", zorder=0)
+    pyplot.scatter(other_categories["Observed"], other_categories[model_name],
+                   s=sizes, color="#ADB6C2", clip_on=False)
 
     # labelling categories clusters, so the graph is a (little more) readable
     for category, color in zip(top_categories.index, colors):
         row = top_categories.loc[category]
-        ax.scatter(row["Observed"], row[model_name], s=95, color=color, label=category)
+        pyplot.scatter(row["Observed"], row[model_name], s=95, color=color, label=category)
 
     for category, row in outliers.iterrows():
         x, y = row["Observed"], row[model_name]
-        ax.scatter(x, y, marker="D", color="black")
-        ax.annotate(category, (x, y), xytext=(-7, 0), textcoords="offset points",
-                    ha="right", va="center", weight="bold")
+        pyplot.scatter(x, y, marker="D", color="black")
+        pyplot.annotate(category, (x, y), xytext=(-7, 0), textcoords="offset points",
+                        ha="right", va="center", weight="bold")
 
     # legend necessary, because colors are not intellegible
-    ax.legend(loc="upper left", ncols=3, bbox_to_anchor=(0, 0.93))
-    fig.savefig(output_path, dpi=200) # again, empirical measurment
+    pyplot.legend(loc="upper left", ncols=3, bbox_to_anchor=(0, 0.93))
+    pyplot.savefig(output_path, dpi=200) # again, empirical measurment
 
-    pyplot.close(fig)
+    pyplot.close()
     print(f"Prediction plot saved to {output_path}")
 
 
-def save_sales_heatmap(totals, output_path):
+def save_sales_heatmap(items, output_dir):
     """
-    Compare actual sales with forecasts by pattern and color.
+    Compare FW19 sweater purchases on the same color and pattern grid
     """
-
-    # comes from h&m dataset, some definitions are slightly weird 
-    # check = chequered, all over pattern = print (on all garment)
     colors = ["Black", "Dark Blue", "Dark Grey", "Grey", "White"]
-    patterns = { "Sweater": ["Solid", "Melange", "Stripe", "Placement print"],
-                "Trousers": ["Solid", "Denim", "Check", "All over pattern"],
-    }
+    patterns = ["Solid", "Melange", "Stripe", "Placement print"]
+    sources = ["Ground truth", "Ridge", "Lasso", "Regression tree"]
+    sweaters = items.loc[
+        items["product_type_name"].eq("Sweater")
+        & items["colour_group_name"].isin(colors)
+        & items["graphical_appearance_name"].isin(patterns)
+    ]
+    totals = sweaters.groupby(["graphical_appearance_name", "colour_group_name"])[sources].sum()
 
-    scale = LogNorm(vmin=10, vmax=200_000)
-    fig, axes = pyplot.subplots(2, len(totals.columns), figsize=(11, 3.9),
-                                sharex=True, sharey="row", layout="constrained")
+    # use the same linear color scale for all four panels
+    vmax = totals.max(axis=None)
+    for source in sources:
+        table = totals[source].unstack("colour_group_name").reindex(index=patterns, columns=colors)
 
-    for row, category in enumerate(patterns):
-        sales = totals[totals.index.get_level_values(0) == category].droplevel(0).astype(float)
+        pyplot.figure(figsize=(5.4, 5.3), layout="constrained")
+        sns.heatmap(table.astype(float), annot=True, fmt=",.0f", cmap="YlGnBu",
+                    vmin=0, vmax=vmax, cbar=False, linewidths=0.5, annot_kws={"size": 12})
+        pyplot.title(source, fontweight="bold", fontsize=14, pad=10)
+        pyplot.xlabel("")
+        pyplot.ylabel("")
+        pyplot.tick_params(length=0, labelrotation=0)
+        pyplot.tick_params(axis="x", labeltop=True, labelbottom=False)
 
-        for col, source in enumerate(totals.columns):
-            ax = axes[row, col]
-            if row == 0:
-                ax.set_title(source, fontweight="bold", fontsize=14, pad=10)
-
-            # one row for pattern and one row per color
-            table = sales[source].unstack("colour_group_name")
-            table = table.reindex(index=patterns[category], columns=colors)
-
-            # color mesh in order to highlight high values with more intense colors
-            sns.heatmap(table, ax=ax, annot=True, fmt=",.0f", cmap="YlGnBu",
-                        norm=scale, cbar=False, linewidths=0.5)
-
-            # set color on X and pattern on Y
-            ax.set(xlabel="", ylabel="")
-            ax.tick_params(length=0, labelrotation=0)
-            ax.tick_params(axis="x", labeltop=row == 0, labelbottom=False, labelsize=8.5)
-
-        axes[row, 0].set_ylabel(category, fontweight="bold", fontsize=14)
-
-    fig.savefig(output_path, dpi=200) # 200 dpi is a pure guessed number
-    pyplot.close(fig)
+        filename = "fw19_sweater_" + source.lower().replace(" ", "_")
+        output_path = output_dir / f"{filename}.png"
+        pyplot.savefig(output_path, dpi=240)
+        pyplot.close()
+        print(f"Heatmap saved to {output_path}")
